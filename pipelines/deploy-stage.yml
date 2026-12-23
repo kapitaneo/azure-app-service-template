@@ -1,0 +1,96 @@
+parameters:
+  - name: environmentName
+    type: string
+    values:
+      - dev
+      - prod
+  - name: dependsOn
+    type: string
+  - name: variableGroup
+    type: string
+  - name: azureDevOpsEnvironment
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: armParametersFile
+    type: string
+    default: ''
+  - name: deploymentPool
+    type: string
+    default: ''
+  - name: requireKeyVaultSecret
+    type: boolean
+    default: false
+
+stages:
+  - stage: Deploy_${{ parameters.environmentName }}
+    displayName: Deploy to ${{ parameters.environmentName }}
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    variables:
+      - group: ${{ parameters.variableGroup }}
+    jobs:
+      - deployment: DeployWebApp
+        environment: ${{ parameters.azureDevOpsEnvironment }}
+        ${{ if ne(parameters.deploymentPool, '') }}:
+          pool:
+            name: ${{ parameters.deploymentPool }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: none
+                - download: none
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: Download release artifact
+                  inputs:
+                    buildType: current
+                    artifactName: release
+                    targetPath: $(Pipeline.Workspace)/release
+
+                - task: AzureResourceManagerTemplateDeployment@3
+                  displayName: Deploy Azure infrastructure
+                  inputs:
+                    deploymentScope: Resource Group
+                    azureResourceManagerConnection: ${{ parameters.serviceConnection }}
+                    action: Create Or Update Resource Group
+                    resourceGroupName: $(resourceGroupName)
+                    location: $(location)
+                    templateLocation: Linked artifact
+                    csmFile: $(Pipeline.Workspace)/release/main.json
+                    ${{ if ne(parameters.armParametersFile, '') }}:
+                      csmParametersFile: $(Pipeline.Workspace)/release/infra/parameters/${{ parameters.armParametersFile }}
+                    overrideParameters: >-
+                      -appNamePrefix "$(appNamePrefix)"
+                      -environmentName "${{ parameters.environmentName }}"
+                      -location "$(location)"
+                    deploymentMode: Incremental
+                    deploymentOutputs: armOutputs
+                    useWithoutJSON: true
+
+                - task: AzureRmWebAppDeployment@4
+                  displayName: Deploy web application ZIP
+                  inputs:
+                    ConnectionType: AzureRM
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    appType: webAppLinux
+                    WebAppName: $(armOutputs.appName.value)
+                    # Explicit resource group and the default site of this environment.
+                    deployToSlotOrASE: true
+                    ResourceGroupName: $(resourceGroupName)
+                    SlotName: production
+                    packageForLinux: $(Pipeline.Workspace)/release/app.zip
+
+                - bash: bash scripts/check-health.sh "$APP_URL/health"
+                  displayName: Check application health
+                  workingDirectory: $(Pipeline.Workspace)/release
+                  env:
+                    APP_URL: $(armOutputs.appUrl.value)
+
+                - ${{ if eq(parameters.requireKeyVaultSecret, true) }}:
+                  - bash: bash scripts/check-health.sh "$APP_URL/health/config" '' 204
+                    displayName: Check Key Vault configuration
+                    workingDirectory: $(Pipeline.Workspace)/release
+                    env:
+                      APP_URL: $(armOutputs.appUrl.value)

@@ -1,0 +1,13 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "privateNetwork": {
+      "value": {
+        "integrationSubnetId": "<integration-subnet-resource-id>",
+        "privateEndpointSubnetId": "<private-endpoint-subnet-resource-id>",
+        "privateDnsZoneId": "<private-dns-zone-resource-id>"
+      }
+    }
+  }
+}

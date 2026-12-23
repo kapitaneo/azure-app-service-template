@@ -1,0 +1,107 @@
+trigger:
+  branches:
+    include:
+      - main
+
+pr:
+  branches:
+    include:
+      - main
+
+parameters:
+  - name: deployDev
+    displayName: Deploy to development
+    type: boolean
+    default: false
+  - name: deployProd
+    displayName: Promote to production after development
+    type: boolean
+    default: false
+
+pool:
+  vmImage: ubuntu-24.04
+
+variables:
+  buildConfiguration: Release
+  appProject: src/SampleWeb/SampleWeb.csproj
+  appAssembly: SampleWeb.dll
+
+stages:
+  - stage: Build
+    displayName: Build and verify
+    jobs:
+      - job: Package
+        steps:
+          - task: UseDotNet@2
+            displayName: Install .NET 10 SDK
+            inputs:
+              packageType: sdk
+              version: 10.0.x
+
+          - task: DotNetCoreCLI@2
+            displayName: Build and publish application
+            inputs:
+              command: publish
+              publishWebProjects: false
+              projects: $(appProject)
+              arguments: '--configuration $(buildConfiguration) --output "$(Agent.TempDirectory)/published-app"'
+              zipAfterPublish: false
+              modifyOutputPath: false
+
+          - bash: |
+              set -euo pipefail
+              app_url=http://127.0.0.1:5080
+              dotnet "./$APP_ASSEMBLY" --urls "$app_url" &
+              app_pid=$!
+              trap 'kill "$app_pid" 2>/dev/null || true; wait "$app_pid" 2>/dev/null || true' EXIT
+              bash "$BUILD_SOURCESDIRECTORY/scripts/check-health.sh" "$app_url/health"
+            displayName: Smoke-test published application
+            workingDirectory: $(Agent.TempDirectory)/published-app
+            env:
+              APP_ASSEMBLY: $(appAssembly)
+              ASPNETCORE_ENVIRONMENT: Production
+
+          - bash: az bicep build --file infra/main.bicep --outfile "$BUILD_ARTIFACTSTAGINGDIRECTORY/main.json"
+            displayName: Compile Bicep
+
+          - task: ArchiveFiles@2
+            displayName: Package the application ZIP
+            inputs:
+              rootFolderOrFile: $(Agent.TempDirectory)/published-app
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/app.zip
+
+          - task: CopyFiles@2
+            displayName: Stage deployment files
+            inputs:
+              SourceFolder: $(Build.SourcesDirectory)
+              Contents: |
+                scripts/check-health.sh
+                infra/parameters/*.parameters.json
+              TargetFolder: $(Build.ArtifactStagingDirectory)
+              OverWrite: true
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish release artifact
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)
+              artifact: release
+
+  - ${{ if eq(parameters.deployDev, true) }}:
+    - template: pipelines/deploy-stage.yml
+      parameters:
+        dependsOn: Build
+        environmentName: dev
+        variableGroup: starter-dev-settings
+        azureDevOpsEnvironment: starter-dev
+        serviceConnection: starter-dev-azure
+
+  - ${{ if and(eq(parameters.deployDev, true), eq(parameters.deployProd, true)) }}:
+    - template: pipelines/deploy-stage.yml
+      parameters:
+        dependsOn: Deploy_dev
+        environmentName: prod
+        variableGroup: starter-prod-settings
+        azureDevOpsEnvironment: starter-prod
+        serviceConnection: starter-prod-azure
